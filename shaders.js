@@ -1,3 +1,5 @@
+import { SKY_GLSL } from './ceu.js';
+
 // ---------- interior da cabine: paralelogramos presos ao aviao ----------
 // (usado pela cena, para a profundidade, e pela passada nitida da cabine)
 export const QUAD_VS = `#version 300 es
@@ -47,14 +49,20 @@ uniform vec3 uSunPos;      // o sol de verdade (uSun e a luz: sol de dia, lua de
 uniform highp sampler2DShadow uPSh;   // mapa de sombra do aviao (malha, ver cabin.js), no referencial do aviao
 uniform mat4 uPShM;
 uniform float uPShOn;
+uniform sampler2D uCloudTex, uMilky;   // nuvens (cumulus, cirros) e Via Lactea (ver ceu.js)
+uniform vec3 uCloudE, uSkyAmb, uHiE;   // luz direta nas nuvens, media do ceu e luz la em cima (ja na exposicao)
+uniform mat3 uGal;         // mundo -> galactico
+uniform float uMilkyK, uDark;
 uniform vec4 uLand;        // farol de pouso: posicao (mundo) e intensidade (0 = apagado)
 uniform vec3 uLandDir;
 
 in vec2 vUV;
 layout(location = 0) out vec4 oColor;
-layout(location = 1) out vec4 oG;   // distancia, tipo, material, 0
+layout(location = 1) out vec4 oG;   // distancia, tipo, material, opacidade das nuvens
 
 const int TER_N = 2048;
+${SKY_GLSL}
+vec3 gHaze;                // bruma do horizonte na direcao deste pixel
 const float TER_CELL = 8.0;
 const float WORLD = 16384.0;
 const float CLOUD_Z = 1500.0;
@@ -108,15 +116,10 @@ float noisePer(float x, float y, int n, int s) {
     int x1 = (x0 + 1) % n, y1 = (y0 + 1) % n;
     return mix(mix(hash3f(x0, y0, s), hash3f(x1, y0, s), fx), mix(hash3f(x0, y1, s), hash3f(x1, y1, s), fx), fy);
 }
-// nuvens periodicas no tamanho do mundo: nao pulam quando o aviao da a volta
-float cloudDensity(float x, float y) {
-    float u = x - uCloudOff.x, v = y - uCloudOff.y;
-    u = (u - WORLD * floor(u / WORLD)) / WORLD;
-    v = (v - WORLD * floor(v / WORLD)) / WORLD;
-    float n = noisePer(u * 10.0, v * 10.0, 10, 11) * 0.52 + noisePer(u * 25.0, v * 25.0, 25, 12) * 0.27 +
-              noisePer(u * 71.0, v * 71.0, 71, 13) * 0.14 + noisePer(u * 205.0, v * 205.0, 205, 14) * 0.07;
-    return smoothstep(0.56, 0.76, n);
-}
+// nuvens: textura que se repete no tamanho do mundo (nao pulam quando o aviao da a volta)
+const float CLOUD_TOP = 720.0, CLOUD_THR = 0.53;
+float cloudN(vec2 p, float lod) { return textureLod(uCloudTex, (p - uCloudOff) / WORLD, lod).r; }
+float cloudDensity(float x, float y) { return smoothstep(CLOUD_THR, CLOUD_THR + 0.09, cloudN(vec2(x, y), 1.0)); }
 
 // ---------- predios ----------
 vec4 boxTex(int i, int k) { int j = i * 3 + k; return texelFetch(uBox, ivec2(j & 1023, j >> 10), 0); }
@@ -358,8 +361,9 @@ vec3 celLight(vec3 base, float ndl, float sh) {
 }
 vec3 fogC(vec3 c, float t) {
     float f = (1.0 - exp(-t / 9000.0)) * 0.82;
+    f += (1.0 - f) * smoothstep(9000.0, 60000.0, t);
     if (uStyle == STYLE_POSTER) f = floor(f * 6.0 + 0.5) / 6.0;
-    return mix(c, uPal[2], f);
+    return mix(c, gHaze, f);
 }
 
 // farol de pouso: cone estreito com queda pela distancia (so pesa de noite)
@@ -375,69 +379,85 @@ vec3 landLight(vec3 p, vec3 n, vec3 base) {
     float att = 1.0 / (1.0 + (d / 70.0) * (d / 70.0));
     return base * vec3(1.0, 0.94, 0.80) * (spot * lam * att * 2.4 * uLand.w);
 }
-// estrelas: pontos fixos no ceu (celulas na direcao), somem perto do horizonte
-vec3 stars(vec3 rd) {
-    vec3 q = rd * 420.0;
-    ivec3 c = ivec3(floor(q));
-    float h = hash3f(c.x, c.y, c.z * 7 + 11);
-    if (h < 0.9935) return vec3(0.0);
-    vec3 f = fract(q) - 0.5;
-    float b = (h - 0.9935) / 0.0065;
-    float core = smoothstep(0.42, 0.0, length(f));
-    return vec3(0.75, 0.82, 1.0) * core * (0.35 + 0.9 * b * b) * smoothstep(0.02, 0.18, rd.z);
+vec3 hazeAt(vec3 rd) { return skyMap(skyRad(vec3(normalize(rd.xy + 1e-5), sin(0.012 - uDip)))); }
+float ign(vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+
+// nuvens no trecho do raio ate tmax: cor (ja exposta, linear, pre-multiplicada) e opacidade.
+// Cada coluna e uma nuvem de base reta cuja altura vem da textura; poucos passos na camada.
+vec4 clouds(vec3 ro, vec3 rd, float tmax, vec3 bg, int steps) {
+    float z0 = CLOUD_Z, z1 = CLOUD_Z + CLOUD_TOP;
+    if (abs(rd.z) < 1e-3) rd.z = rd.z < 0.0 ? -1e-3 : 1e-3;
+    float ta = (z0 - ro.z) / rd.z, tb = (z1 - ro.z) / rd.z;
+    float t0 = max(min(ta, tb), 0.0), t1 = min(max(ta, tb), tmax);
+    if (t1 <= t0 || t0 > 45000.0) return vec4(0.0);
+    t1 = min(t1, t0 + 9000.0);
+    float dt = (t1 - t0) / float(steps), T = 1.0, mu = dot(rd, uSun);
+    float ph = 0.16 + 0.10 * mu * mu + 0.55 * pow(max(mu, 0.0), 10.0);   // beirada acesa contra o sol
+    vec3 C = vec3(0.0), sunStep = uSun * 130.0;
+    float d0 = -1.0;
+    for (int i = 0; i <= steps; i++) {
+        float t = t0 + dt * float(i);
+        vec3 p = ro + rd * t;
+        float h = (p.z - z0) / CLOUD_TOP, lod = max(0.0, log2(max(t * uPix, dt * 0.55) / 16.0));
+        float c = cloudN(p.xy, lod) - CLOUD_THR;
+        float d1 = c - 0.26 * h;
+        if (d1 > -0.06) d1 -= 0.10 * (cloudN(p.xy * 3.0 + p.z * vec2(1.7, -1.3), lod + 1.0) - 0.45);   // detalhe que a altura entorta
+        if (i > 0 && max(d0, d1) > 0.0) {
+            // entre dois pontos a densidade e uma reta: a parte positiva dela tem conta exata (liso, sem chuvisco)
+            float m = max(d0, d1), q = min(d0, d1), dens = q >= 0.0 ? 0.5 * (m + q) : 0.5 * m * m / (m - q);
+            vec3 sp = p + sunStep;
+            float ds = max(cloudN(sp.xy, lod + 0.5) - CLOUD_THR - 0.26 * (h + sunStep.z / CLOUD_TOP), 0.0);
+            float lit = 0.20 + 0.80 * exp(-ds * 14.0 - (1.0 - h) * max(c, 0.0) * 5.0);
+            vec3 L = uCloudE * ph * lit + uSkyAmb * (0.42 + 0.55 * h);
+            float a = 1.0 - exp(-dens * 0.17 * dt), far = 1.0 - exp(-t / 26000.0);
+            C += T * a * mix(L, bg, far * far);
+            T *= 1.0 - a;
+            if (T < 0.02) { T = 0.0; break; }
+        }
+        d0 = d1;
+    }
+    float edge = 1.0 - smoothstep(28000.0, 45000.0, t0);
+    return vec4(C, 1.0 - T) * edge;
 }
 
-vec3 sky(vec3 ro, vec3 rd, out int kind) {
-    float h = clamp(rd.z, 0.0, 1.0);
-    vec3 c = mix(uPal[1], uPal[0], smoothstep(0.0, 0.55, h));
-    if (rd.z < 0.0) c = uPal[2];
-    float mu = dot(rd, uSun);
-    // crepusculo: o lado do sol fica laranja/rosa perto do horizonte, o lado oposto escurece
-    // (a sombra da Terra subindo, com a faixa rosada por cima)
-    float twi = 1.0 - smoothstep(0.0, 0.30, abs(uSunPos.z + 0.03));
-    if (twi > 0.0) {
-        vec2 sd = normalize(uSunPos.xy + vec2(1e-4, 0.0)), dd = normalize(rd.xy + vec2(1e-5, 0.0));
-        float side = dot(sd, dd), hz = 1.0 - smoothstep(0.0, 0.42, max(rd.z, 0.0));
-        float toward = pow(max(side, 0.0), 2.2) * hz * hz;
-        vec3 glow = mix(vec3(1.0, 0.45, 0.20), vec3(1.0, 0.72, 0.42), smoothstep(0.0, 0.25, rd.z));
-        // longe do sol o horizonte da paleta (laranja) vira azul-arroxeado: so o lado do sol fica quente
-        vec3 cool = mix(uPal[0], vec3(0.34, 0.33, 0.55), 0.55) * (1.0 - 0.55 * uNight);
-        float notToward = 1.0 - pow(max(side * 0.5 + 0.5, 0.0), 1.6);
-        c = mix(c, cool, twi * notToward * hz * 0.85);
-        c = mix(c, glow * (0.35 + 0.65 * (1.0 - uNight * 0.6)), twi * toward * 0.85);
-        float away = max(-side, 0.0) * hz;
-        c = mix(c, c * vec3(0.55, 0.55, 0.75), twi * away * 0.6);                                   // lado escuro
-        c = mix(c, vec3(0.80, 0.55, 0.62) * (1.0 - 0.5 * uNight), twi * away * smoothstep(0.08, 0.2, rd.z) * (1.0 - smoothstep(0.2, 0.35, rd.z)) * 0.35);   // faixa rosada
+// ceu linear (exposto) sem nuvens baixas; abaixo do horizonte, mar distante na bruma
+vec3 skyBase(vec3 ro, vec3 rd) {
+    vec3 c = skyRad(rd);
+    if (uDark > 0.0) {   // Via Lactea
+        vec3 g = uGal * rd;
+        vec2 uv = vec2(atan(g.y, g.x) / (2.0 * PI) + 0.5, asin(clamp(g.z, -1.0, 1.0)) / PI + 0.5);
+        vec2 m = textureLod(uMilky, uv, max(0.0, log2(uPix * 163.0))).rg;
+        float X = 1.0 / (max(rd.z + uDip, 0.0) + 0.06);
+        c += uMilkyK * m.r * mix(vec3(0.80, 0.90, 1.08), vec3(1.10, 0.95, 0.78), m.g) * exp(-0.16 * X) * uDark * step(-uDip, rd.z);
     }
-    c += stars(rd) * uNight;
-    float ms = dot(rd, -uSunPos);   // a lua, no lado oposto
-    if (-uSunPos.z > -0.02 && ms > 0.99965) c = vec3(0.93, 0.95, 1.0) * (0.85 + 0.15 * smoothstep(0.99965, 0.99995, ms));
-    else if (-uSunPos.z > -0.02 && ms > 0.9975) c = mix(c, vec3(0.80, 0.86, 1.0), 0.12 * uNight);
-    float ss = dot(rd, uSunPos);    // o sol
-    vec3 sunc = mix(vec3(1.0, 0.99, 0.90), vec3(1.0, 0.62, 0.30), twi);
-    if (uSunPos.z > -0.03) {
-        if (ss > 0.9990) c = sunc;
-        else if (ss > 0.9965) c = mix(c, mix(uPal[5], sunc, twi), 0.6);
-        else if (ss > 0.985) c = mix(c, mix(uPal[5], sunc, twi), 0.18 + 0.2 * twi);
-    }
-    kind = GK_SKY;
-    if (uClouds == 1 && rd.z > 1e-3) {
-        float tc = (CLOUD_Z - ro.z) / rd.z;
-        if (tc > 0.0 && tc < 40000.0) {
-            vec3 q = ro + rd * tc;
-            float d = cloudDensity(q.x, q.y);
-            if (d > 0.28) {
-                float sl = length(uSun.xy) + 1e-4;
-                float ds = cloudDensity(q.x + uSun.x / sl * 140.0, q.y + uSun.y / sl * 140.0);
-                vec3 lit = mix(vec3(1.0, 0.98, 0.96), uPal[5], 0.25) * mix(1.0, 0.30, uNight);
-                vec3 cc = (ds > d + 0.08 || d > 0.75) ? mix(lit, uPal[4], 0.45) : lit;
-                float far = smoothstep(6000.0, 30000.0, tc);
-                c = mix(cc, c, far * 0.7);
-                kind = GK_CLOUD;
-            }
-        }
+    // cirros bem altos: acesos pelo sol que ja se pos aqui embaixo
+    if (uClouds == 1 && rd.z > 0.02) {
+        float tc = (8500.0 - ro.z) / rd.z;
+        vec2 p = ro.xy + rd.xy * tc;
+        float ci = textureLod(uCloudTex, (p - uCloudOff * 1.0) / (WORLD * 3.0), max(0.0, log2(tc * uPix / 48.0))).g;
+        float a = smoothstep(0.52, 0.82, ci) * 0.50 * smoothstep(0.03, 0.22, rd.z);
+        float mu = max(dot(rd, uSunDir), 0.0);
+        c = mix(c, c * 0.55 + uHiE * (0.085 + 0.25 * pow(mu, 8.0)) + uSkyAmb * 0.25, a);
     }
     return c;
+}
+// cor do ceu na tela; ca: opacidade das nuvens (esconde os astros)
+vec3 sky(vec3 ro, vec3 rd, out int kind, out float ca, int steps) {
+    kind = GK_SKY; ca = 0.0;
+    if (rd.z < -sin(uDip) && rd.z < 0.0) {   // o mar some na curva da Terra
+        float t = ro.z / -rd.z;
+        kind = GK_WATER;   // sem contorno na borda do mundo desenhado
+        vec3 sea = mix(vec3(0.10, 0.38, 0.66) * mix(1.0, 0.22, uNight), gHaze, 0.5);
+        return fogC(sea, max(t, 9000.0));
+    }
+    vec3 c = skyBase(ro, rd);
+    if (uClouds == 1) {
+        vec4 k = clouds(ro, rd, 1e9, c, steps);
+        c = c * (1.0 - k.a) + k.rgb;
+        ca = k.a;
+        if (ca > 0.3) kind = GK_CLOUD;
+    }
+    return skyMap(c);
 }
 
 vec3 terrainNormal(vec3 p, float t) {
@@ -511,8 +531,8 @@ vec3 shadeLand(vec3 p, float t, bool primary, out float mat) {
     if (t < 2500.0 && boxShadow(p)) sh = 0.0;
     if (primary && uDrawPlane == 1) sh *= planeShadow(p);
     if (uClouds == 1) {
-        float k = (CLOUD_Z - p.z) / uSun.z;
-        if (k > 0.0 && cloudDensity(p.x + uSun.x * k, p.y + uSun.y * k) > 0.3) sh *= 0.35;
+        float k = (CLOUD_Z - p.z) / max(uSun.z, 0.02);
+        if (k > 0.0 && k < 12000.0 && cloudDensity(p.x + uSun.x * k, p.y + uSun.y * k) > 0.3) sh *= 0.35;
     }
     vec3 c = celLight(base, max(dot(n, uSun), 0.0) * 1.25, sh);
     c *= 0.75 + 0.25 * sa.g;
@@ -534,8 +554,8 @@ vec3 surfaceRefl(vec3 ro, vec3 rd) {
     float th; int box; vec3 bn;
     int hit = march(ro, rd, 6000.0, th, box, bn);
     // o aviao refletido vem da malha (cabin.js), misturado na composicao
-    int kind;
-    if (hit == 0) return sky(ro, rd, kind);
+    int kind; float ca;
+    if (hit == 0) return sky(ro, rd, kind, ca, 4);
     vec3 p = ro + rd * th;
     vec3 c;
     if (hit == 2) c = shadeBox(box, p, bn, ro, kind);
@@ -563,7 +583,8 @@ vec3 shadeWater(vec3 p, vec3 rd, float t) {
     }
     // brilho do sol: some aos poucos com a distancia (evita cintilar)
     float g = smoothstep(0.990, 0.996, dot(normalize(r), uSun)) * (1.0 - smoothstep(1500.0, 6000.0, t));
-    if (sh > 0.5) body = mix(body, vec3(1.0, 1.0, 0.95), 0.85 * g);
+    vec3 gc = skyMap(uCloudE * 0.35);   // brilho do sol (ou da lua) na agua, na cor dele
+    if (sh > 0.5) body = mix(body, gc, 0.85 * g * smoothstep(0.02, 0.4, max(gc.r, gc.b)));
     if (depth < 1.2) {
         float k = noiseSmooth(p.x * 0.4 + uTime * 0.4, p.y * 0.4, 31);
         if (k > 0.45) body = mix(body, vec3(0.95, 0.98, 1.0) * mix(1.0, 0.25, uNight), 0.8 * (1.0 - smoothstep(800.0, 3000.0, t)));
@@ -578,10 +599,13 @@ void main() {
     float th; int box; vec3 bn;
     int hit = march(ro, rd, uViewDist, th, box, bn);
     float tp; vec3 pn, pc;
-    vec3 col; float t = 1e9; int kind = GK_SKY; float mat = 0.0;
+    vec3 col; float t = 1e9; int kind = GK_SKY; float mat = 0.0, ca = 0.0;
+    gHaze = hazeAt(rd);
     // o aviao em si e uma malha desenhada depois, na resolucao da tela (cabin.js)
     if (hit == 0) {
-        col = sky(ro, rd, kind);
+        col = sky(ro, rd, kind, ca, 12);
+        if (kind == GK_WATER) t = max(ro.z / -rd.z, 9000.0);
+        col += (ign(gl_FragCoord.xy + 17.0) - 0.5) / 255.0;   // sem faixas nos degrades da noite
     } else {
         t = th;
         vec3 p = ro + rd * th;
@@ -590,8 +614,12 @@ void main() {
         else { kind = GK_LAND; col = shadeLand(p, th, true, mat); }
         if (kind != GK_LIGHT) col = fogC(col, th);
     }
+    if (uClouds == 1 && ro.z > CLOUD_Z && kind != GK_SKY && kind != GK_CLOUD) {   // nuvem entre o aviao (acima ou dentro dela) e o chao
+        vec4 k = clouds(ro, rd, t, skyRad(vec3(rd.xy, 0.02)), 12);
+        col = col * (1.0 - k.a) + skyMap(k.rgb / max(k.a, 1e-3)) * k.a;
+    }
     oColor = vec4(col, 1.0);
-    oG = vec4(t, float(kind), mat, 0.0);
+    oG = vec4(t, float(kind), mat, ca);
 }`;
 
 // ---------------------------------------------------------------------------
@@ -627,7 +655,7 @@ void main() {
     float c = invd(q);
     bool nearCk = kind == 7 || kindAt(q + ivec2(1, 0)) == 7 || kindAt(q - ivec2(1, 0)) == 7 ||
                   kindAt(q + ivec2(0, 1)) == 7 || kindAt(q - ivec2(0, 1)) == 7;
-    if (c > 0.0 && !nearCk) {
+    if (c > 0.0 && !nearCk && !(kind == GK_WATER && g.x > 8900.0)) {   // o horizonte do mar nao tem contorno
         bool edge = false;
         ivec2 D[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
         for (int k = 0; k < 4; k++) {

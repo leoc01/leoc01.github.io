@@ -3,6 +3,7 @@
 // vai a grade de celulas do painel e do menu (mesmo codigo C do terminal).
 import { Cabin } from './cabin.js';
 import { Lights } from './lights.js';
+import { Ceu } from './ceu.js';
 import { QUAD_VS, QUAD_FAR_VS, SCENE_FS, POST_FS, POINTS_VS, POINTS_FS, BLIT_FS, CELLS_FS, FX_VS, FX_FS } from './shaders.js';
 
 const XTERM = (() => {
@@ -38,6 +39,7 @@ export class Renderer {
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     this.ptsBuf = gl.createBuffer();
     this.cabin = new Cabin(gl, (vs, fs) => this.program(vs, fs));
+    this.ceu = new Ceu(gl, (vs, fs) => this.program(vs, fs));
     this.lights = new Lights(gl, (vs, fs) => this.program(vs, fs));
     // explosao: um quad por particula (instanciado), atributos num VAO proprio
     this.progFx = this.program(FX_VS, FX_FS);
@@ -306,6 +308,7 @@ export class Renderer {
     gl.uniform1f(u.uPix, 2 * I[12] / f.iw);
     gl.uniform4fv(u.uPB, this.planeBoxes);
     gl.uniform1i(u.uNPB, this.nPlaneBoxes);
+    this.ceu.sceneUniforms(p, 10);
     this.drawQuad(p);
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(true);
@@ -360,6 +363,8 @@ export class Renderer {
       gl.viewport(0, H - viewH, W, viewH);
       this.cabin.compose(quad, 0, H - viewH, Math.max(1, Math.round((window.devicePixelRatio || 1) * 1.1)), this.tG, f.iw / W, f.ih / viewH, refl);
     }
+    // 4b2) astros, satelites e jatos: na tela, escondidos por relevo, nuvens e cabine
+    this.ceu.draw(I, I[14], W, viewH, H - viewH, { g: this.tG, gw: f.iw, gh: f.ih, a: this.cabin.aTex, aw: W, ah: viewH });
     // 4d) explosao/fumaca do acidente, na tela, por cima do mundo e do destroco (escondida pelo que esta na frente)
     if (f.nfx > 0) {
       p = this.progFx;

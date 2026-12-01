@@ -152,6 +152,10 @@ async function main() {
   setProgress(0.94, 'Enviando o mundo para a placa de video...');
   await new Promise((r) => setTimeout(r, 0));
   w.voo_init(parseInt(params.get('hora') || '2', 10));
+  // o ceu e o de hoje (fase da lua, planetas); ?data=2026-12-01 escolhe outro dia
+  const dm = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(params.get('data') || ''), now0 = new Date();
+  const utc = dm ? Date.UTC(+dm[1], dm[2] - 1, +dm[3]) : Date.UTC(now0.getFullYear(), now0.getMonth(), now0.getDate());
+  w.voo_set_date(Math.round((utc - Date.UTC(2000, 0, 1)) / 86400000));
   renderer.uploadWorld(w);
   let sunVersion = w.voo_sun_version();
   setProgress(1, '');
@@ -254,6 +258,7 @@ async function main() {
     const nobjs = w.voo_nobjs();
     const objs = new Float32Array(w.memory.buffer, w.voo_objs(), nobjs * 8);
     const rail = railData || (railData = new Float32Array(w.memory.buffer, w.voo_rail(), w.voo_nrail() * 3).slice());
+    renderer.ceu.update(w);
     renderer.frame({ info: I, points, npts, fx, nfx, cells, cols, rows, vrows: vrowsPrev, iw, ih, smooth, objs, nobjs, rail });
     return I;
   };

@@ -8,10 +8,10 @@ import { VERSAO } from './versao.js';
 const KEY_LEFT = 258, KEY_RIGHT = 259, KEY_ESC = 261, KEY_ENTER = 262;
 
 // rotulos e valores com acento (o C fala ASCII)
-const LABELS = ['Continuar voo', 'Cenário', 'Reiniciar no aeroporto', 'Horário', 'Câmera externa', 'Pixel da imagem',
+const LABELS = ['Continuar voo', 'Cenário', 'Reiniciar no aeroporto', 'Horário', 'Nuvens', 'Câmera externa', 'Pixel da imagem',
   'Suavizar bordas', 'Saída de som', 'Volume do avião', 'Volume do ambiente', 'Volume do rádio', 'Sair do jogo'];
-const QUIT = 11;
-const GROUPS = { 0: 'Voo', 3: 'Ambiente', 4: 'Imagem', 7: 'Som', [QUIT]: '' };
+const QUIT = 12;
+const GROUPS = { 0: 'Voo', 3: 'Ambiente', 5: 'Imagem', 8: 'Som', [QUIT]: '' };
 const VALUES = { manha: 'manhã', 'meio-dia': 'meio-dia', tarde: 'tarde', 'por do sol': 'pôr do sol', noite: 'noite',
   nao: 'não', sim: 'sim', baixa: 'baixa', normal: 'normal', alta: 'alta', 'sem limite': 'sem limite',
   desligado: 'desligado', 'alto-falantes': 'alto-falantes', 'fones 3D': 'fones 3D' };
